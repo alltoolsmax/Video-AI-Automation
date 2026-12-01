@@ -1,0 +1,78 @@
+# Mac build: Apple chip + Intel. Started by hand. The source is encrypted; logs are kept encrypted too.
+name: build-mac
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: unpack
+        env:
+          BUILD_KEY: ${{ secrets.BUILD_KEY }}
+        run: node unpack.mjs source.bin work
+      - name: build
+        working-directory: work
+        run: |
+          mkdir -p out-mac
+          { npm install -g pnpm@9.15.9 && pnpm install --frozen-lockfile && bash scripts/desktop/build-mac.sh; } > out-mac/build.log 2>&1 || { echo "build failed: see the encrypted log"; exit 1; }
+      - name: test
+        working-directory: work
+        timeout-minutes: 20
+        run: |
+          bash scripts/desktop/test-mac.sh > out-mac/test.log 2>&1 || { echo "test failed: see the encrypted log"; exit 1; }
+      - name: seal logs
+        if: always()
+        env:
+          BUILD_KEY: ${{ secrets.BUILD_KEY }}
+        run: |
+          cd work 2>/dev/null || exit 0
+          find out-mac -type f \( -name '*.log' -o -name '*.json' -o -name '*.png' \) -print0 | tar -czf ../log.tar.gz --null -T -
+          cd .. && node unpack.mjs --seal log.tar.gz log.bin
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: log-${{ matrix.runner }}
+          path: log.bin
+          if-no-files-found: ignore
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dmg-${{ matrix.runner }}
+          path: work/out-mac/*.dmg  # update + first installation
+          compression-level: 0
+          retention-days: 3
+  package:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: unpack
+        env:
+          BUILD_KEY: ${{ secrets.BUILD_KEY }}
+        run: node unpack.mjs source.bin work
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dmg-*
+          merge-multiple: true
+          path: work/out
+      - working-directory: work
+        run: node scripts/desktop/package-mac.mjs out > /dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac
+          path: work/out/*
+          compression-level: 0
+          retention-days: 3
