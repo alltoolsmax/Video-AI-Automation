@@ -1,0 +1,196 @@
+# Builds Windows (update installer) and macOS (Apple chip + Intel) from the encrypted source, then
+# optionally publishes them as release v<version> of this repository, marked Latest.
+# Started by hand: Actions > build > Run workflow.  publish unticked = test build (files kept 3 days as artifacts);
+# publish ticked = release for customers (the licence server reads video_win.json / video_mac.json of the Latest release).
+# The source is encrypted (BUILD_KEY secret); build logs are encrypted too, because this repository is public.
+name: build
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish to customers (release v<version>, marked Latest)"
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      # The update installer only fits customers' full installation when its Node is byte-identical to that one's
+      # (installer/base.json). Node 26.13.1 is the version of the full installer on the "full" release.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26.13.1
+      - name: unpack
+        env:
+          BUILD_KEY: ${{ secrets.BUILD_KEY }}
+        run: node unpack.mjs source.bin work
+      - name: build
+        working-directory: work
+        run: |
+          mkdir -p out-win
+          {
+            set -e
+            node --version
+            [ -f "C:/Program Files (x86)/Inno Setup 6/ISCC.exe" ] || choco install innosetup -y --no-progress
+            npm install -g pnpm@9.15.9
+            pnpm install --frozen-lockfile
+            node scripts/desktop/check-version.mjs
+            npx tauri build --ci --no-bundle
+            node installer/build-installer.mjs
+          } > out-win/build.log 2>&1 || { echo "build failed: see the encrypted log"; exit 1; }
+          V=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          mkdir -p ../win && cp "dist-installer/github-cap-nhat-v$V/"* ../win/
+          ls -l ../win
+      - name: seal logs
+        if: always()
+        env:
+          BUILD_KEY: ${{ secrets.BUILD_KEY }}
+        run: |
+          [ -d work/out-win ] || exit 0
+          tar -czf log.tar.gz -C work out-win
+          node unpack.mjs --seal log.tar.gz log.bin
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: log-windows
+          path: log.bin
+          if-no-files-found: ignore
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win
+          path: win/*
+          compression-level: 0
+          retention-days: 3
+
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: unpack
+        env:
+          BUILD_KEY: ${{ secrets.BUILD_KEY }}
+        run: node unpack.mjs source.bin work
+      - name: build
+        working-directory: work
+        run: |
+          mkdir -p out-mac
+          { npm install -g pnpm@9.15.9 && pnpm install --frozen-lockfile && bash scripts/desktop/build-mac.sh; } > out-mac/build.log 2>&1 || { echo "build failed: see the encrypted log"; exit 1; }
+      - name: test
+        working-directory: work
+        timeout-minutes: 20
+        run: |
+          bash scripts/desktop/test-mac.sh > out-mac/test.log 2>&1 || { echo "test failed: see the encrypted log"; exit 1; }
+      - name: seal logs
+        if: always()
+        env:
+          BUILD_KEY: ${{ secrets.BUILD_KEY }}
+        run: |
+          cd work 2>/dev/null || exit 0
+          find out-mac -type f \( -name '*.log' -o -name '*.json' -o -name '*.png' \) -print0 | tar -czf ../log.tar.gz --null -T -
+          cd .. && node unpack.mjs --seal log.tar.gz log.bin
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: log-${{ matrix.runner }}
+          path: log.bin
+          if-no-files-found: ignore
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dmg-${{ matrix.runner }}
+          path: work/out-mac/*.dmg  # update + first installation
+          compression-level: 0
+          retention-days: 3
+
+  package:
+    needs: [windows, mac]
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: unpack
+        env:
+          BUILD_KEY: ${{ secrets.BUILD_KEY }}
+        run: node unpack.mjs source.bin work
+      - id: v
+        run: echo "version=$(node -p "require('./work/src-tauri/tauri.conf.json').version")" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dmg-*
+          merge-multiple: true
+          path: work/out
+      - uses: actions/download-artifact@v4
+        with:
+          name: win
+          path: work/out
+      - name: package mac
+        working-directory: work
+        run: node scripts/desktop/package-mac.mjs out > /dev/null
+      - name: check
+        working-directory: work/out
+        run: |
+          V=${{ steps.v.outputs.version }}
+          node -e '
+            const fs=require("fs"),c=require("crypto"),V=process.argv[1];
+            const sha=f=>c.createHash("sha256").update(fs.readFileSync(f)).digest("hex");
+            const w=JSON.parse(fs.readFileSync("video_win.json","utf8"));
+            if(w.version!==V||sha("video_ai_mrhuynh_win.exe")!==w.sha256||fs.statSync("video_ai_mrhuynh_win.exe").size!==w.size) throw new Error("windows files do not match video_win.json");
+            const m=JSON.parse(fs.readFileSync("video_mac.json","utf8"));
+            if(m.version!==V) throw new Error("mac version "+m.version);
+            for(const a of m.archs){const f=m[a].file;if(sha(f)!==m[a].sha256||fs.statSync(f).size!==m[a].size) throw new Error("bad "+f);}
+            console.log("ok",V);' "$V"
+          ls -l
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: work/out/*
+          compression-level: 0
+          retention-days: 3
+
+  publish:
+    if: ${{ inputs.publish }}
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      V: ${{ needs.package.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: out
+      - name: release v${{ needs.package.outputs.version }}
+        working-directory: out
+        run: |
+          R="$GITHUB_REPOSITORY"
+          gh release view "v$V" -R "$R" > /dev/null 2>&1 \
+            || gh release create "v$V" -R "$R" --title "Video AI - Automation v$V" --notes "Video AI - Automation cho Windows và macOS."
+          gh release upload "v$V" -R "$R" --clobber \
+            video_ai_mrhuynh_win.exe video_ai_mrhuynh_win.zip video_win.json \
+            video_ai_mrhuynh_mac_apple.dmg video_ai_mrhuynh_mac_intel.dmg video_mac.json video-ai-automation-macos.zip
+          gh release edit "v$V" -R "$R" --draft=false --latest
+          gh release view "v$V" -R "$R" --json assets -q '.assets[]|.name+" "+(.size|tostring)'
+          echo "Windows: https://github.com/$R/releases/download/v$V/video_ai_mrhuynh_win.zip" >> "$GITHUB_STEP_SUMMARY"
+          echo "Mac: https://github.com/$R/releases/download/v$V/video-ai-automation-macos.zip" >> "$GITHUB_STEP_SUMMARY"
