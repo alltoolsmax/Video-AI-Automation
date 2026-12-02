@@ -16,12 +16,31 @@ on:
         description: "Publish to customers (release v<version>, marked Latest)"
         type: boolean
         default: false
+      check_token:
+        description: "Only check that PRIVATE_SOURCE_TOKEN can read the private repository (builds nothing)"
+        type: boolean
+        default: false
 permissions:
   contents: read
 env:
   SOURCE_REPO: alltoolsmax/Video-AI-Automation-Private
 jobs:
+  check-token:
+    if: ${{ inputs.check_token }}
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
+    steps:
+      - run: |
+          [ -n "$GH_TOKEN" ] || { echo "PRIVATE_SOURCE_TOKEN is empty"; exit 1; }
+          case "$GH_TOKEN" in github_pat_*) echo "token kind: fine-grained";; ghp_*) echo "token kind: classic";; *) echo "token kind: other";; esac
+          echo -n "who: "; gh api user --jq .login || echo "token not valid (401)"
+          echo -n "public repo: "; gh api repos/alltoolsmax/Video-AI-Automation --jq .full_name || true
+          echo -n "private repo: "; gh api "repos/$SOURCE_REPO" --jq '.full_name+" pull="+(.permissions.pull|tostring)' || { echo "no access to $SOURCE_REPO"; exit 1; }
+          echo -n "contents: "; gh api "repos/$SOURCE_REPO/contents/package.json" --jq .name || { echo "cannot read contents"; exit 1; }
+
   windows:
+    if: ${{ !inputs.check_token }}
     runs-on: windows-2022
     timeout-minutes: 90
     defaults:
@@ -61,6 +80,7 @@ jobs:
           retention-days: 1
 
   mac:
+    if: ${{ !inputs.check_token }}
     strategy:
       fail-fast: false
       matrix:
@@ -93,6 +113,7 @@ jobs:
           retention-days: 1
 
   package:
+    if: ${{ !inputs.check_token }}
     needs: [windows, mac]
     runs-on: ubuntu-latest
     outputs:
@@ -148,7 +169,7 @@ jobs:
           retention-days: 1
 
   publish:
-    if: ${{ inputs.publish }}
+    if: ${{ inputs.publish && !inputs.check_token }}
     needs: package
     runs-on: ubuntu-latest
     permissions:
