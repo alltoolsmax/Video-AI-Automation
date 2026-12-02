@@ -39,16 +39,17 @@ jobs:
         working-directory: work
         run: |
           mkdir -p out-win
-          {
-            set -e
+          # A separate bash, so that set -e stops at the first failing step (it is ignored inside a "|| ..." list).
+          # package-import-method=copy: linked from pnpm's store on this runner, TypeScript resolves files into the store and fails.
+          bash -e -c '
             node --version
             [ -f "C:/Program Files (x86)/Inno Setup 6/ISCC.exe" ] || choco install innosetup -y --no-progress
             npm install -g pnpm@9.15.9
-            pnpm install --frozen-lockfile
+            pnpm install --frozen-lockfile --config.package-import-method=copy
             node scripts/desktop/check-version.mjs
             npx tauri build --ci --no-bundle
             node installer/build-installer.mjs
-          } > out-win/build.log 2>&1 || { echo "build failed: see the encrypted log"; exit 1; }
+          ' > out-win/build.log 2>&1 || { echo "build failed: see the encrypted log"; exit 1; }
           V=$(node -p "require('./src-tauri/tauri.conf.json').version")
           mkdir -p ../win && cp "dist-installer/github-cap-nhat-v$V/"* ../win/
           ls -l ../win
