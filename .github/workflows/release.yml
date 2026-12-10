@@ -1,0 +1,197 @@
+# Build workflow that runs in the PUBLIC repository alltoolsmax/Video-AI-Automation (kho A), where GitHub Actions
+# minutes are free, while the source stays in the PRIVATE repository (kho B): each job checks kho B out with the
+# secret PRIVATE_SOURCE_TOKEN (fine-grained, Contents read-only on Video-AI-Automation-Private). Nothing of the
+# source is committed to kho A, no build log is printed or kept (kho A's run logs and artifacts are public), and
+# only the installers and update files are published, as release v<version> of kho A, marked Latest.
+# The master copy lives in kho B (installer/public-build/); it is copied to kho A's .github/workflows/ for a release
+# and removed from kho A afterwards. Started by hand: Actions > release > Run workflow.
+name: release
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch / commit of the private repository to build"
+        default: main
+      publish:
+        description: "Publish to customers (release v<version>, marked Latest)"
+        type: boolean
+        default: false
+      check_token:
+        description: "Only check that PRIVATE_SOURCE_TOKEN can read the private repository (builds nothing)"
+        type: boolean
+        default: false
+permissions:
+  contents: read
+env:
+  SOURCE_REPO: alltoolsmax/Video-AI-Automation-Private
+jobs:
+  check-token:
+    if: ${{ inputs.check_token }}
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
+    steps:
+      - run: |
+          [ -n "$GH_TOKEN" ] || { echo "PRIVATE_SOURCE_TOKEN is empty"; exit 1; }
+          case "$GH_TOKEN" in github_pat_*) echo "token kind: fine-grained";; ghp_*) echo "token kind: classic";; *) echo "token kind: other";; esac
+          echo -n "who: "; gh api user --jq .login || echo "token not valid (401)"
+          echo -n "public repo: "; gh api repos/alltoolsmax/Video-AI-Automation --jq .full_name || true
+          echo -n "private repo: "; gh api "repos/$SOURCE_REPO" --jq '.full_name+" pull="+(.permissions.pull|tostring)' || { echo "no access to $SOURCE_REPO"; exit 1; }
+          echo -n "contents: "; gh api "repos/$SOURCE_REPO/contents/package.json" --jq .name || { echo "cannot read contents"; exit 1; }
+
+  windows:
+    if: ${{ !inputs.check_token }}
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
+          persist-credentials: false
+      # The update installer only fits customers' full installation when its Node is byte-identical to that one's
+      # (installer/base.json): Node 26.13.1.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26.13.1
+      - name: build
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          bash -e -c '
+            [ -f "C:/Program Files (x86)/Inno Setup 6/ISCC.exe" ] || choco install innosetup -y --no-progress
+            npm install -g pnpm@9.15.9
+            pnpm install --frozen-lockfile --config.package-import-method=copy
+            node scripts/desktop/check-version.mjs
+            npx tauri build --ci --no-bundle
+            node installer/build-installer.mjs
+          ' > "$RUNNER_TEMP/out/build.log" 2>&1 || { echo "Windows build failed (log not shown: this repository is public)"; exit 1; }
+          V=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          mkdir -p win && cp "dist-installer/github-cap-nhat-v$V/"* win/
+          ls -l win
+      - uses: actions/upload-artifact@v4
+        with:
+          name: win
+          path: win/*
+          compression-level: 0
+          retention-days: 1
+
+  mac:
+    if: ${{ !inputs.check_token }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-14, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: build
+        run: |
+          mkdir -p out-mac
+          { npm install -g pnpm@9.15.9 && pnpm install --frozen-lockfile && bash scripts/desktop/build-mac.sh; } > "$RUNNER_TEMP/build.log" 2>&1 || { echo "Mac build failed (log not shown: this repository is public)"; exit 1; }
+      - name: test
+        timeout-minutes: 20
+        run: |
+          bash scripts/desktop/test-mac.sh > "$RUNNER_TEMP/test.log" 2>&1 || { echo "Mac test failed (log not shown: this repository is public)"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dmg-${{ matrix.runner }}
+          path: out-mac/*.dmg
+          compression-level: 0
+          retention-days: 1
+
+  package:
+    if: ${{ !inputs.check_token }}
+    needs: [windows, mac]
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - id: v
+        run: echo "version=$(node -p "require('./src-tauri/tauri.conf.json').version")" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dmg-*
+          merge-multiple: true
+          path: out
+      - uses: actions/download-artifact@v4
+        with:
+          name: win
+          path: out
+      - name: package mac
+        run: node scripts/desktop/package-mac.mjs out > /dev/null 2>&1 || { echo "Mac packaging failed"; exit 1; }
+      - name: check
+        working-directory: out
+        run: |
+          node -e '
+            const fs=require("fs"),c=require("crypto"),V=process.argv[1];
+            const sha=f=>c.createHash("sha256").update(fs.readFileSync(f)).digest("hex");
+            const w=JSON.parse(fs.readFileSync("video_win.json","utf8"));
+            if(w.version!==V||sha("video_ai_mrhuynh_win.exe")!==w.sha256||fs.statSync("video_ai_mrhuynh_win.exe").size!==w.size) throw new Error("windows files do not match video_win.json");
+            const m=JSON.parse(fs.readFileSync("video_mac.json","utf8"));
+            if(m.version!==V) throw new Error("mac version "+m.version);
+            for(const a of m.archs){const f=m[a].file;if(sha(f)!==m[a].sha256||fs.statSync(f).size!==m[a].size) throw new Error("bad "+f);}
+            console.log("ok",V);' "${{ steps.v.outputs.version }}"
+          ls -l
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: |
+            out/video_ai_mrhuynh_win.exe
+            out/video_ai_mrhuynh_win.zip
+            out/video_win.json
+            out/video_ai_mrhuynh_mac_apple.dmg
+            out/video_ai_mrhuynh_mac_intel.dmg
+            out/video_mac.json
+            out/video-ai-automation-macos.zip
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    if: ${{ inputs.publish && !inputs.check_token }}
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      V: ${{ needs.package.outputs.version }}
+      R: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: out
+      - name: release v${{ needs.package.outputs.version }}
+        working-directory: out
+        run: |
+          gh release view "v$V" -R "$R" > /dev/null 2>&1 \
+            || gh release create "v$V" -R "$R" --title "Video AI - Automation v$V" --notes "Video AI - Automation cho Windows và macOS."
+          gh release upload "v$V" -R "$R" --clobber \
+            video_ai_mrhuynh_win.exe video_ai_mrhuynh_win.zip video_win.json \
+            video_ai_mrhuynh_mac_apple.dmg video_ai_mrhuynh_mac_intel.dmg video_mac.json video-ai-automation-macos.zip
+          gh release edit "v$V" -R "$R" --draft=false --latest
+          gh release view "v$V" -R "$R" --json assets -q '.assets[]|.name+" "+(.size|tostring)'
+          echo "Windows: https://github.com/$R/releases/download/v$V/video_ai_mrhuynh_win.zip" >> "$GITHUB_STEP_SUMMARY"
+          echo "Mac: https://github.com/$R/releases/download/v$V/video-ai-automation-macos.zip" >> "$GITHUB_STEP_SUMMARY"
