@@ -1,0 +1,21 @@
+name: voice-check
+on: { workflow_dispatch: { inputs: { ref: { default: main } } } }
+permissions: { contents: read }
+jobs:
+  mac:
+    strategy: { fail-fast: false, matrix: { runner: [macos-15, macos-15-intel] } }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: alltoolsmax/Video-AI-Automation-Private, ref: "${{ inputs.ref }}", token: "${{ secrets.PRIVATE_SOURCE_TOKEN }}", persist-credentials: false }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: voice
+        run: |
+          cat > "$RUNNER_TEMP/t.cjs" <<'J'
+          const g=require(process.env.GITHUB_WORKSPACE+'/chu-dong/giong.cjs');const s=()=>Math.round(process.uptime())+'s';
+          process.on('exit',c=>console.log('exit',c,s()));
+          (async()=>{console.log(process.version,process.arch,JSON.stringify(g.status()));await g.install();console.log('installed',s(),JSON.stringify(g.status()));const b=await g.speak('Xin chào, đây là giọng đọc mẫu.','Trúc Ly');console.log('spoke',s(),b.length);g.close()})().catch(e=>{console.log('ERR',s(),e.message);process.exit(1)});
+          J
+          node "$RUNNER_TEMP/t.cjs"
