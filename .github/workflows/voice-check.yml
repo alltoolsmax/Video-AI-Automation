@@ -1,21 +1,36 @@
 name: voice-check
-on: { workflow_dispatch: { inputs: { ref: { default: main } } } }
-permissions: { contents: read }
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        default: main
+permissions:
+  contents: read
+env:
+  SOURCE_REPO: alltoolsmax/Video-AI-Automation-Private
 jobs:
   mac:
-    strategy: { fail-fast: false, matrix: { runner: [macos-15, macos-15-intel] } }
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 12
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-        with: { repository: alltoolsmax/Video-AI-Automation-Private, ref: "${{ inputs.ref }}", token: "${{ secrets.PRIVATE_SOURCE_TOKEN }}", persist-credentials: false }
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.PRIVATE_SOURCE_TOKEN }}
+          persist-credentials: false
       - uses: actions/setup-node@v4
-        with: { node-version: 22 }
-      - name: voice
+        with:
+          node-version: 22
+      - name: build
         run: |
-          cat > "$RUNNER_TEMP/t.cjs" <<'J'
-          const g=require(process.env.GITHUB_WORKSPACE+'/chu-dong/giong.cjs');const s=()=>Math.round(process.uptime())+'s';
-          process.on('exit',c=>console.log('exit',c,s()));
-          (async()=>{console.log(process.version,process.arch,JSON.stringify(g.status()));await g.install();console.log('installed',s(),JSON.stringify(g.status()));const b=await g.speak('Xin chào, đây là giọng đọc mẫu.','Trúc Ly');console.log('spoke',s(),b.length);g.close()})().catch(e=>{console.log('ERR',s(),e.message);process.exit(1)});
-          J
-          node "$RUNNER_TEMP/t.cjs"
+          mkdir -p out-mac
+          { npm install -g pnpm@9.15.9 && pnpm install --frozen-lockfile && bash scripts/desktop/build-mac.sh; } > "$RUNNER_TEMP/build.log" 2>&1 || { echo "Mac build failed (log not shown: this repository is public)"; exit 1; }
+      - name: test
+        timeout-minutes: 20
+        run: |
+          bash scripts/desktop/test-mac.sh > "$RUNNER_TEMP/test.log" 2>&1 || { echo "Mac test failed (log not shown: this repository is public). Steps reached:"; grep -E '^(STEP|ok  |FAIL)' "$RUNNER_TEMP/test.log" || true; exit 1; }
